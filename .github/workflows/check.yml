@@ -1,0 +1,198 @@
+# The checks a version goes through before a Lightair catalog lists it.
+#
+# Lightair's catalog (packages.lightair.app) starts this with workflow_dispatch; community
+# catalogs can call it with workflow_call and read the results artifacts instead of a callback.
+#
+# Every input is untrusted text: none is ever written into a script; each reaches the steps
+# through environment variables only.
+#
+# The jobs that download and run package code hold no secrets and no OIDC token. Only the report
+# job, on a fresh runner that never runs package code, can prove itself to the catalog.
+
+name: check
+
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: "Package id", required: true, type: string }
+      version: { description: "Version", required: true, type: string }
+      tier: { description: "Tier (1-4)", required: true, type: string }
+      files: { description: "JSON: [{platform, url, size}]", required: true, type: string }
+      runners: { description: "linux,macos,windows", required: true, type: string }
+      nonces: { description: "JSON: {runner: nonce}", required: true, type: string }
+      deep: { description: "The longer run", required: false, default: "false", type: string }
+      reasons: { description: "Why a longer run was asked for", required: false, default: "", type: string }
+      callback: { description: "Where the report goes", required: false, default: "", type: string }
+  workflow_call:
+    inputs:
+      id: { required: true, type: string }
+      version: { required: true, type: string }
+      tier: { required: true, type: string }
+      files: { required: true, type: string }
+      runners: { required: false, default: "linux", type: string }
+      nonces: { required: false, default: "{}", type: string }
+      deep: { required: false, default: "false", type: string }
+      reasons: { required: false, default: "", type: string }
+      callback: { required: false, default: "", type: string }
+      any_host: { description: "Allow package files from any HTTPS host (community catalogs)", required: false, default: false, type: boolean }
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.run_id }}
+
+env:
+  # lightair-core's commit the checker is built from (a repository variable, set after each push).
+  CORE_REV: ${{ vars.LIGHTAIR_CORE_REV || 'main' }}
+  CORE_REPO: https://github.com/Lightair-Project/lightair-core
+
+jobs:
+  run-linux:
+    name: Linux (static checks, the headless run, malware scans)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      FILES: ${{ inputs.files }}
+      DEEP: ${{ inputs.deep }}
+      ANY_HOST: ${{ inputs.any_host || false }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/cache@v4
+        with:
+          path: ~/.lightair-check
+          key: lightair-check-${{ runner.os }}-${{ env.CORE_REV }}
+      - name: The checker
+        run: |
+          if [ ! -x ~/.lightair-check/bin/lightair-check ]; then
+            cargo install --locked --git "$CORE_REPO" --rev "$CORE_REV" lightair-check --root ~/.lightair-check
+          fi
+      - name: Scanners
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clamav yara unzip
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --quiet || true
+      - name: Download
+        run: node scripts/download.mjs
+      - name: Check
+        run: |
+          mkdir -p out out/previews extracted
+          i=0
+          while IFS=$'\t' read -r path url platform; do
+            i=$((i+1))
+            ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
+            if [ "$DEEP" = "true" ]; then deep=--deep; else deep=; fi
+            ~/.lightair-check/bin/lightair-check run "$path" --json "out/run-$i.json" --previews out/previews $deep
+            mkdir -p "extracted/$i" && unzip -q -o "$path" -d "extracted/$i" || true
+          done < pkgs/list.tsv
+          clamscan --recursive --infected --no-summary pkgs extracted > out/clamav.txt || true
+          yara --recursive --no-warnings rules/lightair.yar extracted > out/yara.txt || true
+          node scripts/assemble.mjs linux
+      - uses: actions/upload-artifact@v4
+        with: { name: result-linux, path: out/linux.json, retention-days: 7, if-no-files-found: ignore }
+
+  run-macos:
+    name: macOS (the helper in the app's sandbox)
+    if: contains(inputs.runners, 'macos')
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      FILES: ${{ inputs.files }}
+      ANY_HOST: ${{ inputs.any_host || false }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/cache@v4
+        with:
+          path: ~/.lightair-check
+          key: lightair-check-${{ runner.os }}-${{ runner.arch }}-${{ env.CORE_REV }}
+      - name: The checker
+        run: |
+          if [ ! -x ~/.lightair-check/bin/lightair-check ]; then
+            cargo install --locked --git "$CORE_REPO" --rev "$CORE_REV" lightair-check --root ~/.lightair-check
+          fi
+      - name: Download
+        run: node scripts/download.mjs macos
+      - name: Run the helper
+        run: |
+          mkdir -p out
+          i=0
+          while IFS=$'\t' read -r path url platform; do
+            i=$((i+1))
+            [ "$platform" = "any" ] && platform=macos-arm64
+            ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
+            ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json"
+          done < pkgs/list.tsv
+          node scripts/assemble.mjs macos
+      - uses: actions/upload-artifact@v4
+        with: { name: result-macos, path: out/macos.json, retention-days: 7, if-no-files-found: ignore }
+
+  run-windows:
+    name: Windows (the helper in the app's sandbox)
+    if: contains(inputs.runners, 'windows')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run: { shell: bash }
+    env:
+      FILES: ${{ inputs.files }}
+      ANY_HOST: ${{ inputs.any_host || false }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/cache@v4
+        with:
+          path: ~/.lightair-check
+          key: lightair-check-${{ runner.os }}-${{ env.CORE_REV }}
+      - name: The checker
+        run: |
+          if [ ! -x ~/.lightair-check/bin/lightair-check.exe ]; then
+            cargo install --locked --git "$CORE_REPO" --rev "$CORE_REV" lightair-check --root ~/.lightair-check
+          fi
+      - name: Download
+        run: node scripts/download.mjs windows
+      - name: Run the helper
+        run: |
+          mkdir -p out
+          i=0
+          while IFS=$'\t' read -r path url platform; do
+            i=$((i+1))
+            [ "$platform" = "any" ] && platform=windows-x64
+            ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
+            ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json"
+          done < pkgs/list.tsv
+          node scripts/assemble.mjs windows
+      - uses: actions/upload-artifact@v4
+        with: { name: result-windows, path: out/windows.json, retention-days: 7, if-no-files-found: ignore }
+
+  report:
+    name: Report to the catalog
+    needs: [run-linux, run-macos, run-windows]
+    if: always() && inputs.callback != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ID: ${{ inputs.id }}
+      VERSION: ${{ inputs.version }}
+      RUNNERS: ${{ inputs.runners }}
+      NONCES: ${{ inputs.nonces }}
+      CALLBACK: ${{ inputs.callback }}
+      AUDIENCE: https://packages.lightair.app
+      ABUSECH_AUTH_KEY: ${{ secrets.ABUSECH_AUTH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { pattern: result-*, path: results, merge-multiple: true }
+        continue-on-error: true
+      - name: Send
+        run: node scripts/send.mjs

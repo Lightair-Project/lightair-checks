@@ -1,0 +1,77 @@
+# A community catalog for Lightair: adds every release listed in packages.txt to the signed
+# catalog in catalog/, signs it again every day (its timestamp lasts a few days), and serves it
+# with GitHub Pages. Users add https://<owner>.github.io/<repository>/ in Lightair (Settings ›
+# Plugins › Catalogs), or open lightair://catalog?url=<that address>.
+#
+# Needs: the repository secret CATALOG_KEY (the key file `lightair-pack catalog init` made), and
+# Settings › Pages › Source: GitHub Actions.
+
+name: catalog
+
+on:
+  push:
+    branches: [main]
+    paths: [packages.txt]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: catalog
+  cancel-in-progress: false
+
+env:
+  CORE_REV: ${{ vars.LIGHTAIR_CORE_REV || 'main' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.lightair-pack
+          key: lightair-pack-${{ runner.os }}-${{ env.CORE_REV }}
+      - name: lightair-pack
+        run: |
+          if [ ! -x ~/.lightair-pack/bin/lightair-pack ]; then
+            cargo install --locked --git https://github.com/Lightair-Project/lightair-core --rev "$CORE_REV" lightair-pack --root ~/.lightair-pack
+          fi
+      - name: Add new releases and sign
+        env:
+          CATALOG_KEY: ${{ secrets.CATALOG_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          printf '%s' "$CATALOG_KEY" > "$RUNNER_TEMP/key.json"
+          touch catalog/.added
+          grep -vE '^\s*(#|$)' packages.txt | while read -r release; do
+            if ! grep -qxF "$release" catalog/.added; then
+              ~/.lightair-pack/bin/lightair-pack catalog add catalog --key "$RUNNER_TEMP/key.json" --release "$release"
+              echo "$release" >> catalog/.added
+            fi
+          done
+          ~/.lightair-pack/bin/lightair-pack catalog sign catalog --key "$RUNNER_TEMP/key.json"
+          rm -f "$RUNNER_TEMP/key.json"
+      - name: Keep the catalog in the repository
+        run: |
+          git config user.name "catalog"
+          git config user.email "catalog@users.noreply.github.com"
+          git add catalog
+          git diff --cached --quiet || git commit -m "Catalog signed $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: catalog }
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.pages.outputs.page_url }}" }
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4

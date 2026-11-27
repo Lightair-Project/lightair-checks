@@ -1,0 +1,2 @@
+# One GitHub Release per line, as owner/repo@tag. Each must be an immutable release in a public
+# repository, made with `lightair-pack publish --no-register`. Lines starting with # are ignored.
