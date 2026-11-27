@@ -45,6 +45,9 @@ env:
   # lightair-core's commit the checker is built from (a repository variable, set after each push).
   CORE_REV: ${{ vars.LIGHTAIR_CORE_REV || 'main' }}
   CORE_REPO: https://github.com/Lightair-Project/lightair-core
+  # The desktop's commit the helper runner (lightair-helper-run, lightair-sandbox) is built from.
+  DESKTOP_REV: ${{ vars.LIGHTAIR_DESKTOP_REV || 'main' }}
+  DESKTOP_REPO: https://github.com/Lightair-Project/lightair
 
 jobs:
   run-linux:
@@ -69,9 +72,11 @@ jobs:
           if [ ! -x ~/.lightair-check/bin/lightair-check ]; then
             cargo install --locked --git "$CORE_REPO" --rev "$CORE_REV" lightair-check --root ~/.lightair-check
           fi
-      - name: Scanners
+      - name: Scanners, a software GPU, FFmpeg and Chromium
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q clamav yara unzip
+          sudo apt-get update -q && sudo apt-get install -y -q clamav yara unzip mesa-vulkan-drivers ffmpeg
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
           sudo systemctl stop clamav-freshclam || true
           sudo freshclam --quiet || true
       - name: Download
@@ -85,6 +90,9 @@ jobs:
             ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
             if [ "$DEEP" = "true" ]; then deep=--deep; else deep=; fi
             ~/.lightair-check/bin/lightair-check run "$path" --json "out/run-$i.json" --previews out/previews $deep
+            # widgets: their pages in headless Chromium, every request recorded
+            ~/.lightair-check/bin/lightair-check widget-pages "$path" --out "out/wpages-$i" \
+              && node scripts/widget-run.mjs "out/wpages-$i" "out/widget-$i.json" || true
             mkdir -p "extracted/$i" && unzip -q -o "$path" -d "extracted/$i" || true
           done < pkgs/list.tsv
           clamscan --recursive --infected --no-summary pkgs extracted > out/clamav.txt || true
@@ -115,17 +123,27 @@ jobs:
           if [ ! -x ~/.lightair-check/bin/lightair-check ]; then
             cargo install --locked --git "$CORE_REPO" --rev "$CORE_REV" lightair-check --root ~/.lightair-check
           fi
+      - uses: actions/cache@v4
+        with:
+          path: ~/.lightair-runner
+          key: lightair-runner-${{ runner.os }}-${{ runner.arch }}-${{ env.DESKTOP_REV }}
+      - name: The desktop's helper runner and sandbox launcher
+        run: |
+          if [ ! -x ~/.lightair-runner/bin/lightair-helper-run ]; then
+            cargo install --locked --git "$DESKTOP_REPO" --rev "$DESKTOP_REV" lightair-helper-run lightair-sandbox --root ~/.lightair-runner
+          fi
       - name: Download
         run: node scripts/download.mjs macos
       - name: Run the helper
         run: |
           mkdir -p out
           i=0
+          export LIGHTAIR_SANDBOX=~/.lightair-runner/bin/lightair-sandbox
           while IFS=$'\t' read -r path url platform; do
             i=$((i+1))
             [ "$platform" = "any" ] && platform=macos-arm64
             ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
-            ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json"
+            ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json" --runner ~/.lightair-runner/bin/lightair-helper-run
           done < pkgs/list.tsv
           node scripts/assemble.mjs macos
       - uses: actions/upload-artifact@v4
@@ -155,6 +173,17 @@ jobs:
           if [ ! -x ~/.lightair-check/bin/lightair-check.exe ]; then
             cargo install --locked --git "$CORE_REPO" --rev "$CORE_REV" lightair-check --root ~/.lightair-check
           fi
+      - uses: actions/cache@v4
+        with:
+          path: ~/.lightair-runner
+          key: lightair-runner-${{ runner.os }}-${{ env.DESKTOP_REV }}
+      - name: The desktop's helper runner
+        run: |
+          # Windows helpers aren't sandboxed yet (AppContainer): the runner starts the helper as a
+          # plain program in this throwaway machine and its report says so.
+          if [ ! -x ~/.lightair-runner/bin/lightair-helper-run.exe ]; then
+            cargo install --locked --git "$DESKTOP_REPO" --rev "$DESKTOP_REV" lightair-helper-run --root ~/.lightair-runner
+          fi
       - name: Download
         run: node scripts/download.mjs windows
       - name: Run the helper
@@ -165,7 +194,7 @@ jobs:
             i=$((i+1))
             [ "$platform" = "any" ] && platform=windows-x64
             ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
-            ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json"
+            ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json" --runner ~/.lightair-runner/bin/lightair-helper-run.exe
           done < pkgs/list.tsv
           node scripts/assemble.mjs windows
       - uses: actions/upload-artifact@v4

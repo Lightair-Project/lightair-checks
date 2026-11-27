@@ -8,7 +8,7 @@ const out = { runner, checks: [], observed: { network: [], files: [], processes:
 const CODE_MAX = 512 * 1024;
 let codeSize = 0;
 
-for (const name of readdirSync("out").filter((n) => /^(static|run|helper)-\d+\.json$/.test(n)).sort()) {
+for (const name of readdirSync("out").filter((n) => /^(static|run|widget|helper)-\d+\.json$/.test(n)).sort()) {
   const o = JSON.parse(readFileSync(`out/${name}`, "utf8"));
   out.checks.push(...(o.checks ?? []));
   for (const k of Object.keys(out.observed)) out.observed[k].push(...(o.observed?.[k] ?? []));
