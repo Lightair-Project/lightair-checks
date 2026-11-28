@@ -141,8 +141,15 @@ jobs:
           export LIGHTAIR_SANDBOX=~/.lightair-runner/bin/lightair-sandbox
           while IFS=$'\t' read -r path url platform; do
             i=$((i+1))
-            [ "$platform" = "any" ] && platform=macos-arm64
+            host=macos-arm64; [ "$(uname -m)" = "x86_64" ] && host=macos-x64
+            [ "$platform" = "any" ] && platform=$host
             ~/.lightair-check/bin/lightair-check static "$path" --json "out/static-$i.json" --url "$url"
+            if [ "$platform" != "$host" ]; then
+              # An Intel build on an Apple silicon runner would run under Rosetta inside the sandbox,
+              # which isn't how an Intel Mac runs it: checked statically only, and said so.
+              printf '{"checks":[{"name":"helper-run-%s","version":"1","results":[{"verdict":"note","message":"not run: this runner is %s, and a build for another Mac is checked by its static checks only","file":null}]}]}' "$platform" "$host" > "out/helper-$i.json"
+              continue
+            fi
             ~/.lightair-check/bin/lightair-check helper-run "$path" --platform "$platform" --json "out/helper-$i.json" --runner ~/.lightair-runner/bin/lightair-helper-run
           done < pkgs/list.tsv
           node scripts/assemble.mjs macos
