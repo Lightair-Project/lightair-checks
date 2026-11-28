@@ -184,12 +184,12 @@ jobs:
         with:
           path: ~/.lightair-runner
           key: lightair-runner-${{ runner.os }}-${{ env.DESKTOP_REV }}
-      - name: The desktop's helper runner
+      - name: The desktop's helper runner and sandbox bridge
         run: |
-          # Windows helpers aren't sandboxed yet (AppContainer): the runner starts the helper as a
-          # plain program in this throwaway machine and its report says so.
-          if [ ! -x ~/.lightair-runner/bin/lightair-helper-run.exe ]; then
-            cargo install --locked --git "$DESKTOP_REPO" --rev "$DESKTOP_REV" lightair-helper-run --root ~/.lightair-runner
+          # The helper runs in its AppContainer, as in Lightair; lightair-sandbox.exe is the
+          # network bridge inside it, found beside the runner.
+          if [ ! -x ~/.lightair-runner/bin/lightair-helper-run.exe ] || [ ! -x ~/.lightair-runner/bin/lightair-sandbox.exe ]; then
+            cargo install --locked --git "$DESKTOP_REPO" --rev "$DESKTOP_REV" lightair-helper-run lightair-sandbox --root ~/.lightair-runner
           fi
       - name: Download
         run: node scripts/download.mjs windows
