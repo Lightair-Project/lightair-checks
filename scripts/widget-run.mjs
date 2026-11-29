@@ -28,6 +28,11 @@ const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
 // --- the local server: the pages and their files, and the bridge's WebSocket
 const server = createServer((req, res) => {
   const url = new URL(req.url, "http://x");
+  // Lightair serves its platform icons beside every page; the run draws a plain stand-in
+  if (url.pathname.startsWith("/icons/")) {
+    res.writeHead(200, { "content-type": "image/svg+xml" });
+    return res.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5" fill="none" stroke="#9aa3b2" stroke-width="2"/></svg>');
+  }
   let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "");
   if (path.endsWith("/")) path += "index.html";
   const file = join(dir, path);
@@ -80,6 +85,8 @@ const network = [];
 const refused = [];
 const asked = [];
 const results = [];
+const previews = [];
+const MAX_PREVIEWS = 4;
 const note = (message, file = null) => results.push({ verdict: "note", message, file });
 const fail = (message, file = null) => results.push({ verdict: "fail", message, file });
 
@@ -131,6 +138,32 @@ try {
     if (metrics.JSHeapUsedSize > 256 * 1024 * 1024) fail(`it used ${(metrics.JSHeapUsedSize / 1048576).toFixed(0)} MB of memory`, w.path);
     for (const e of [...new Set(errors)].slice(0, 5)) note(`console error: ${e}`, w.path);
     if (!sockets.get(w.id)?.size) note("it never connected to Lightair's bridge", w.path);
+    // the listing's pictures: the first widgets as they look after a minute of events and an
+    // alert, over a neutral backdrop (widgets are transparent), as WebP
+    if (previews.length < MAX_PREVIEWS) {
+      try {
+        // a short burst of distinct events first, so lists and chat show more than one line
+        manifest.events.forEach((e, i) => send({ type: "event", event: { ...e, id: 1000 + i, native_id: `preview-${i}` } }));
+        await page.clock.runFor(800);
+        send({ type: "alert", event: manifest.events.find((e) => e.kind && e.kind.type === "paid") || manifest.events[0] });
+        await page.clock.runFor(1500);
+        await page.waitForTimeout(300);
+        await page.addStyleTag({ content: "html{background:#24272d !important}" });
+        const png = await page.screenshot({ type: "png" });
+        const webp = await page.evaluate(async (b64) => {
+          const img = new Image();
+          img.src = "data:image/png;base64," + b64;
+          await img.decode();
+          const c = document.createElement("canvas");
+          c.width = img.width; c.height = img.height;
+          c.getContext("2d").drawImage(img, 0, 0);
+          return c.toDataURL("image/webp", 0.86).split(",")[1];
+        }, png.toString("base64"));
+        if (webp) previews.push({ name: (w.path.split("/").pop() || w.id).slice(0, 80), webp_base64: webp });
+      } catch (e) {
+        note(`couldn't take its picture: ${String(e.message || e).slice(0, 120)}`, w.path);
+      }
+    }
     await context.close();
   }
 } finally {
@@ -144,7 +177,8 @@ if (!results.length) results.push({ verdict: "pass", message: `${manifest.widget
 const seen = new Set();
 const uniqueNetwork = network.filter((n) => { const k = `${n.host}:${n.port}:${n.allowed}`; return !seen.has(k) && seen.add(k); });
 const out = {
-  checks: [{ name: "widget-run", version: "1.0.0", results }],
+  checks: [{ name: "widget-run", version: "1.1.0", results }],
+  previews,
   observed: { network: uniqueNetwork, files: [], processes: [], sandbox_violations: [] },
 };
 writeFileSync(outFile, JSON.stringify(out, null, 1));
