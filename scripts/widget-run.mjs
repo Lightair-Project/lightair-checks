@@ -68,9 +68,40 @@ server.on("upgrade", (req, socket, head) => {
         ws.send(JSON.stringify({ type: "fetched", ref: msg.ref, ok: false, status: 0, error: "the check doesn't fetch" }));
       }
     });
-    ws.send(JSON.stringify({ type: "load", fields: w?.fields || {}, session: {}, storage: {}, recents: manifest.events.slice(0, 3), data: {} }));
+    ws.send(JSON.stringify({ type: "load", fields: w?.fields || {}, session: sampleSession, storage: {}, recents: manifest.events.slice(0, 3), data: {} }));
   });
 });
+// this session's totals from the sample events, shaped as Lightair's (latest of each kind, counts,
+// money per currency, the biggest gift), so tickers and labels have something to show
+const sampleSession = (() => {
+  const kindOf = (e) => {
+    const t = e.kind && e.kind.type;
+    if (t === "follow") return "follow";
+    if (t === "membership") return "sub";
+    if (t === "raid") return "raid";
+    if (t === "paid") return e.paid && e.paid.currency === "BITS" ? "cheer" : "paid";
+    return t === "message" ? "message" : null;
+  };
+  const s = { latest: {}, counts: {}, totals: {}, top: null };
+  for (const e of manifest.events) {
+    const k = kindOf(e);
+    if (!k) continue;
+    s.counts[k] = (s.counts[k] || 0) + 1;
+    if (k === "message") continue;
+    const sum = {
+      name: e.user ? e.user.display_name : "", platform: e.platform,
+      amount: e.kind && e.kind.viewers != null ? e.kind.viewers : e.paid ? e.paid.amount : 1,
+      display: e.paid ? e.paid.display : e.headline || "", currency: e.paid ? e.paid.currency : "",
+      text: e.text || "", ts: e.ts_ms,
+    };
+    s.latest[k] = sum;
+    if (e.paid) {
+      s.totals[e.paid.currency] = (s.totals[e.paid.currency] || 0) + e.paid.amount;
+      if (!s.top || (s.top.currency === e.paid.currency && s.top.amount < e.paid.amount)) s.top = sum;
+    }
+  }
+  return s;
+})();
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
 const origin = `127.0.0.1:${port}`;
@@ -86,7 +117,8 @@ const refused = [];
 const asked = [];
 const results = [];
 const previews = [];
-const MAX_PREVIEWS = 4;
+const shots = [];
+const MAX_SHOTS = 12;
 const note = (message, file = null) => results.push({ verdict: "note", message, file });
 const fail = (message, file = null) => results.push({ verdict: "fail", message, file });
 
@@ -138,40 +170,30 @@ try {
     if (metrics.JSHeapUsedSize > 256 * 1024 * 1024) fail(`it used ${(metrics.JSHeapUsedSize / 1048576).toFixed(0)} MB of memory`, w.path);
     for (const e of [...new Set(errors)].slice(0, 5)) note(`console error: ${e}`, w.path);
     if (!sockets.get(w.id)?.size) note("it never connected to Lightair's bridge", w.path);
-    // the listing's pictures: the first widgets as they look after a minute of events and an
-    // alert, over a neutral backdrop (widgets are transparent), as WebP
-    if (previews.length < MAX_PREVIEWS) {
+    // the listing's pictures: each widget as it looks after a minute of events, a burst of
+    // distinct ones (so lists and chat show more than a line) and an alert, kept transparent;
+    // put together into the pictures after the run
+    if (shots.length < MAX_SHOTS) {
       try {
-        // a short burst of distinct events first, so lists and chat show more than one line
         manifest.events.forEach((e, i) => send({ type: "event", event: { ...e, id: 1000 + i, native_id: `preview-${i}` } }));
         await page.clock.runFor(800);
         send({ type: "alert", event: manifest.events.find((e) => e.kind && e.kind.type === "paid") || manifest.events[0] });
         await page.clock.runFor(1500);
         await page.waitForTimeout(300);
-        await page.addStyleTag({ content: "html{background:#24272d !important}" });
-        const png = await page.screenshot({ type: "png" });
-        const webp = await page.evaluate(async (b64) => {
-          const img = new Image();
-          img.src = "data:image/png;base64," + b64;
-          await img.decode();
-          // the catalog keeps pictures under 100 KB: lower the quality, then the size, to fit
-          for (const scale of [1, 0.75, 0.5]) {
-            const c = document.createElement("canvas");
-            c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-            for (const q of [0.86, 0.72, 0.58]) {
-              const b64 = c.toDataURL("image/webp", q).split(",")[1];
-              if (b64.length * 0.75 < 95_000) return b64;
-            }
-          }
-          return null;
-        }, png.toString("base64"));
-        if (webp) previews.push({ name: (w.path.split("/").pop() || w.id).slice(0, 80), webp_base64: webp });
+        const png = await page.screenshot({ type: "png", omitBackground: true });
+        shots.push({ name: (w.path.split("/").pop() || w.id).slice(0, 80), kind: w.kind || "custom", width: w.width, height: w.height, png: png.toString("base64") });
       } catch (e) {
         note(`couldn't take its picture: ${String(e.message || e).slice(0, 120)}`, w.path);
       }
     }
     await context.close();
+  }
+  if (shots.length) {
+    try {
+      previews.push(...(await compose(browser, shots)));
+    } catch (e) {
+      note(`couldn't put its pictures together: ${String(e.message || e).slice(0, 120)}`);
+    }
   }
 } finally {
   await browser.close();
@@ -190,3 +212,85 @@ const out = {
 };
 writeFileSync(outFile, JSON.stringify(out, null, 1));
 console.log(`widget run: ${manifest.widgets.length} widget(s), ${results.filter((r) => r.verdict === "fail").length} failure(s)`);
+
+// The listing's pictures, from the widgets' own transparent shots: first a scene with every widget
+// placed as on a stream (anything full-screen behind, an alert box in the middle, the tallest
+// widget at the left, the rest along the right, the top and the bottom), then the first widgets
+// one by one, cropped to what they draw. WebP, each under the catalog's 100 KB.
+async function compose(browser, shots) {
+  const ctx = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await ctx.newPage();
+  const out = await page.evaluate(async (shots) => {
+    const load = async (s) => { const i = new Image(); i.src = "data:image/png;base64," + s.png; await i.decode(); return i; };
+    const imgs = await Promise.all(shots.map(load));
+    const backdrop = (c, w, h) => {
+      const g = c.createRadialGradient(w * 0.62, h * 0.38, 0, w * 0.5, h * 0.5, w * 0.75);
+      g.addColorStop(0, "#3a4660"); g.addColorStop(0.55, "#1d2433"); g.addColorStop(1, "#11151d");
+      c.fillStyle = g; c.fillRect(0, 0, w, h);
+    };
+    const webp = (canvas) => {
+      for (const scale of [1, 0.8, 0.6, 0.45]) {
+        const c = document.createElement("canvas");
+        c.width = Math.round(canvas.width * scale); c.height = Math.round(canvas.height * scale);
+        c.getContext("2d").drawImage(canvas, 0, 0, c.width, c.height);
+        for (const q of [0.86, 0.72, 0.58]) {
+          const b64 = c.toDataURL("image/webp", q).split(",")[1];
+          if (b64.length * 0.75 < 95_000) return b64;
+        }
+      }
+      return null;
+    };
+    // what a shot draws: its bounding box where it isn't transparent
+    const bounds = (img) => {
+      const c = document.createElement("canvas"); c.width = img.width; c.height = img.height;
+      const x = c.getContext("2d"); x.drawImage(img, 0, 0);
+      const d = x.getImageData(0, 0, img.width, img.height).data;
+      let x0 = img.width, y0 = img.height, x1 = -1, y1 = -1;
+      for (let y = 0; y < img.height; y += 2) for (let xx = 0; xx < img.width; xx += 2) {
+        if (d[(y * img.width + xx) * 4 + 3] > 12) { if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      }
+      return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 2, h: y1 - y0 + 2 };
+    };
+    const results = [];
+
+    // the scene, at 1920×1080
+    const W = 1920, H = 1080, M = 40;
+    const scene = document.createElement("canvas"); scene.width = W; scene.height = H;
+    const c = scene.getContext("2d"); backdrop(c, W, H);
+    const items = shots.map((s, i) => ({ s, img: imgs[i], b: bounds(imgs[i]) })).filter((it) => it.b);
+    const full = items.filter((it) => it.s.width >= 1600 && it.s.height >= 900);
+    for (const it of full) c.drawImage(it.img, 0, 0, W, H);
+    const rest = items.filter((it) => !full.includes(it));
+    const placed = [];
+    const free = (r) => r.x >= M && r.y >= M && r.x + r.w <= W - M && r.y + r.h <= H - M &&
+      placed.every((p) => r.x + r.w + 16 <= p.x || p.x + p.w + 16 <= r.x || r.y + r.h + 16 <= p.y || p.y + p.h + 16 <= r.y);
+    const put = (it, x, y) => { const r = { x, y, w: it.b.w, h: it.b.h }; if (!free(r)) return false; placed.push(r); c.drawImage(it.img, it.b.x, it.b.y, it.b.w, it.b.h, x, y, it.b.w, it.b.h); return true; };
+    const alert = rest.find((it) => it.s.kind === "alert-box");
+    if (alert) put(alert, Math.round((W - alert.b.w) / 2), Math.round((H - alert.b.h) / 2));
+    const others = rest.filter((it) => it !== alert).sort((a, b) => b.b.h - a.b.h);
+    const tall = others.find((it) => it.b.h > it.b.w);
+    if (tall) put(tall, M, H - M - tall.b.h);
+    for (const it of others.filter((o) => o !== tall)) {
+      const spots = [];
+      for (let y = M; y + it.b.h <= H - M; y += 20) spots.push([W - M - it.b.w, y]);
+      for (let x = M; x + it.b.w <= W - M; x += 20) spots.push([x, M], [x, H - M - it.b.h]);
+      spots.sort((a, b) => Math.hypot(a[0] + it.b.w / 2 - W / 2, a[1] + it.b.h / 2 - H / 2) < Math.hypot(b[0] + it.b.w / 2 - W / 2, b[1] + it.b.h / 2 - H / 2) ? 1 : -1);
+      for (const [x, y] of spots) if (put(it, x, y)) break;
+    }
+    const sceneShot = webp(scene);
+    if (sceneShot) results.push({ name: "scene", webp_base64: sceneShot });
+
+    // the first widgets one by one, cropped, on the same backdrop
+    for (const it of rest.slice(0, 3)) {
+      const pad = 48, w = Math.max(it.b.w + pad * 2, 640), h = Math.max(it.b.h + pad * 2, 400);
+      const one = document.createElement("canvas"); one.width = w; one.height = h;
+      const x = one.getContext("2d"); backdrop(x, w, h);
+      x.drawImage(it.img, it.b.x, it.b.y, it.b.w, it.b.h, Math.round((w - it.b.w) / 2), Math.round((h - it.b.h) / 2), it.b.w, it.b.h);
+      const b64 = webp(one);
+      if (b64) results.push({ name: it.s.name, webp_base64: b64 });
+    }
+    return results;
+  }, shots);
+  await ctx.close();
+  return out.slice(0, 4);
+}
