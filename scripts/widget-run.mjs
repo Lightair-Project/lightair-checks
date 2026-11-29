@@ -154,10 +154,17 @@ try {
           const img = new Image();
           img.src = "data:image/png;base64," + b64;
           await img.decode();
-          const c = document.createElement("canvas");
-          c.width = img.width; c.height = img.height;
-          c.getContext("2d").drawImage(img, 0, 0);
-          return c.toDataURL("image/webp", 0.86).split(",")[1];
+          // the catalog keeps pictures under 100 KB: lower the quality, then the size, to fit
+          for (const scale of [1, 0.75, 0.5]) {
+            const c = document.createElement("canvas");
+            c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+            for (const q of [0.86, 0.72, 0.58]) {
+              const b64 = c.toDataURL("image/webp", q).split(",")[1];
+              if (b64.length * 0.75 < 95_000) return b64;
+            }
+          }
+          return null;
         }, png.toString("base64"));
         if (webp) previews.push({ name: (w.path.split("/").pop() || w.id).slice(0, 80), webp_base64: webp });
       } catch (e) {
